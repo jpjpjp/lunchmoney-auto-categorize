@@ -23,6 +23,9 @@ type LMTransaction = {
   amount: number; // positive number
   currency?: string | null;
   notes?: string | null;
+  asset_id?: number | null;
+  plaid_account_id?: number | null;
+  account_name?: string | null;
   category_id: number | null;
   status?: string | null;
   is_group?: boolean;
@@ -79,6 +82,13 @@ type LMTransaction = {
 
 // Add a small type for suggestions
 type CategorySuggestion = { name: string; justification?: string; confidence?: number | null };
+type CategorizationChoice = { categoryId: number; notes: string | null };
+type LMAccount = {
+  id: number;
+  name?: string | null;
+  display_name?: string | null;
+  institution_name?: string | null;
+};
 
 // Provider/model presets
 type ProviderId = "openai" | "anthropic" | "google";
@@ -413,6 +423,59 @@ async function getCategories(token: string): Promise<LMCategory[]> {
   return (data.categories || []).filter(c => !c.is_group && !c.archived);
 }
 
+type AccountNameLookup = {
+  assetNames: Map<number, string>;
+  plaidAccountNames: Map<number, string>;
+};
+
+function accountDisplayName(account: LMAccount): string {
+  return (
+    account.display_name || account.name || account.institution_name || `Account ${account.id}`
+  );
+}
+
+async function getAccountNameLookup(token: string): Promise<AccountNameLookup> {
+  const lookup: AccountNameLookup = {
+    assetNames: new Map(),
+    plaidAccountNames: new Map(),
+  };
+
+  try {
+    const data = await lmFetch<{ assets: LMAccount[] }>(token, "/assets");
+    for (const account of data.assets || []) {
+      lookup.assetNames.set(account.id, accountDisplayName(account));
+    }
+  } catch (error) {
+    console.warn("Could not fetch manual account names", error);
+  }
+
+  try {
+    const data = await lmFetch<{ plaid_accounts: LMAccount[] }>(token, "/plaid_accounts");
+    for (const account of data.plaid_accounts || []) {
+      lookup.plaidAccountNames.set(account.id, accountDisplayName(account));
+    }
+  } catch (error) {
+    console.warn("Could not fetch Plaid account names", error);
+  }
+
+  return lookup;
+}
+
+function attachAccountNames(
+  transactions: LMTransaction[],
+  lookup: AccountNameLookup
+): LMTransaction[] {
+  return transactions.map(transaction => ({
+    ...transaction,
+    account_name:
+      (transaction.asset_id ? lookup.assetNames.get(transaction.asset_id) : undefined) ||
+      (transaction.plaid_account_id
+        ? lookup.plaidAccountNames.get(transaction.plaid_account_id)
+        : undefined) ||
+      null,
+  }));
+}
+
 async function getTransactions(
   token: string,
   start: string,
@@ -431,16 +494,17 @@ async function getTransactions(
   return (data.transactions || []).filter(t => !t.is_group && t.category_id === null);
 }
 
-async function updateTransactionCategory(
+async function updateTransaction(
   token: string,
   id: number,
-  categoryId: number
+  choice: CategorizationChoice
 ): Promise<void> {
   await lmFetch(token, `/transactions/${id}`, {
     method: "PUT",
     body: JSON.stringify({
       transaction: {
-        category_id: categoryId,
+        category_id: choice.categoryId,
+        notes: choice.notes,
       },
     }),
   });
@@ -525,6 +589,7 @@ function buildTransactionPrompt(t: LMTransaction): string {
     `- Amount: ${t.amount}`,
     `- Currency: ${t.currency ?? plaidMeta?.iso_currency_code ?? ""}`,
     `- Date: ${t.date}`,
+    `- Account: ${t.account_name ?? "Unknown"}`,
     `- Notes: ${t.notes ?? ""}`,
     `- Plaid Category: ${plaidCategory}${catId ? ` (#${catId})` : ""}`,
     `- Personal Finance Category: ${_pfc}${pfcConfidence ? ` (${pfcConfidence} confidence)` : ""}`,
@@ -786,6 +851,20 @@ function renderTransactionCard(container: HTMLElement, t: LMTransaction): void {
   rowAmt.appendChild(vAmt);
   details.appendChild(rowAmt);
 
+  if (t.account_name) {
+    const rowAccount = document.createElement("div");
+    rowAccount.className = "tx-detail-row";
+    const lAccount = document.createElement("span");
+    lAccount.className = "tx-detail-label";
+    lAccount.textContent = "Account:";
+    const vAccount = document.createElement("span");
+    vAccount.className = "tx-detail-value";
+    vAccount.textContent = t.account_name;
+    rowAccount.appendChild(lAccount);
+    rowAccount.appendChild(vAccount);
+    details.appendChild(rowAccount);
+  }
+
   if (plaidCategory) {
     const rowPlaid = document.createElement("div");
     rowPlaid.className = "tx-detail-row";
@@ -800,21 +879,6 @@ function renderTransactionCard(container: HTMLElement, t: LMTransaction): void {
     details.appendChild(rowPlaid);
   }
 
-  if (t.notes && t.notes.trim()) {
-    const rowNotes = document.createElement("div");
-    rowNotes.className = "tx-detail-row";
-    const lNotes = document.createElement("span");
-    lNotes.className = "tx-detail-label";
-    lNotes.textContent = "Notes:";
-    const vNotes = document.createElement("span");
-    vNotes.className = "tx-detail-value";
-    vNotes.style.fontStyle = "italic";
-    vNotes.textContent = t.notes;
-    rowNotes.appendChild(lNotes);
-    rowNotes.appendChild(vNotes);
-    details.appendChild(rowNotes);
-  }
-
   container.appendChild(details);
 }
 
@@ -825,11 +889,12 @@ async function promptUserForCategoryWithLoading(
   model: string,
   apiKey: string,
   systemPrompt: string
-): Promise<number | null> {
+): Promise<CategorizationChoice | null> {
   // Set up modal content first
   const txPreview = $("#txPreview");
   const suggestWrap = $("#suggestWrap");
   const select = $("#catSelect") as HTMLSelectElement;
+  const notesInput = $("#notesInput") as HTMLInputElement;
   const modalTitle = $("#modalTitle");
 
   // Reset modal title to default
@@ -844,6 +909,7 @@ async function promptUserForCategoryWithLoading(
   renderTransactionCard(txPreview, t);
   suggestWrap.textContent = "";
   populateCategorySelect(select, categories);
+  notesInput.value = t.notes ?? "";
 
   // Open modal with transaction info visible
   openModal();
@@ -955,13 +1021,14 @@ async function promptUserForCategory(
   t: LMTransaction,
   categories: LMCategory[],
   suggestions?: CategorySuggestion[]
-): Promise<number | null> {
+): Promise<CategorizationChoice | null> {
   const _modal = $("#modal");
   const suggestWrap = $("#suggestWrap");
   const select = $("#catSelect") as HTMLSelectElement;
   const btnSave = $("#saveBtn") as HTMLButtonElement;
   const btnSkip = $("#skipBtn") as HTMLButtonElement;
   const btnCancelModal = $("#cancelBtnModal") as HTMLButtonElement;
+  const notesInput = $("#notesInput") as HTMLInputElement;
 
   // Clear suggestions and populate with new ones
   suggestWrap.textContent = "";
@@ -1045,12 +1112,12 @@ async function promptUserForCategory(
   if (!isCoarse && window.innerWidth > 640) {
     setTimeout(() => select.focus(), 0);
   }
-  return new Promise<number | null>(resolve => {
+  return new Promise<CategorizationChoice | null>(resolve => {
     const onSave = async () => {
       const val = select.value.trim();
       if (val) {
         showModalLoading("Saving category...");
-        resolve(Number(val));
+        resolve({ categoryId: Number(val), notes: notesInput.value.trim() || null });
       } else {
         resolve(null);
       }
@@ -1070,7 +1137,7 @@ async function promptUserForCategory(
         e.preventDefault();
         onCancel();
       }
-      if (e.key === "Enter") {
+      if (e.key === "Enter" && e.target !== notesInput) {
         e.preventDefault();
         onSave();
       }
@@ -1203,8 +1270,11 @@ async function run() {
     }
     log(`Found ${categories.length} active categories.`, "ok");
 
-    log(`Fetching uncategorized transactions from ${start} to ${end}...`);
-    const txs = await getTransactions(lmToken, start, end);
+    log("Fetching account names...");
+    const accountLookup = await getAccountNameLookup(lmToken);
+
+    log("Fetching uncategorized transactions from " + start + " to " + end + "...");
+    const txs = attachAccountNames(await getTransactions(lmToken, start, end), accountLookup);
     if (!txs.length) {
       log("No uncategorized transactions found in the selected range.", "warn");
       return;
@@ -1230,7 +1300,7 @@ async function run() {
         }
 
         // Open modal first, then show loading while getting suggestions
-        const chosenId = await promptUserForCategoryWithLoading(
+        const choice = await promptUserForCategoryWithLoading(
           t,
           categories,
           provider,
@@ -1243,7 +1313,7 @@ async function run() {
           closeModal(); // Ensure modal is closed when cancelled
           break;
         }
-        if (!chosenId) {
+        if (!choice) {
           log(`Skipped: ${title}`, "warn");
           closeModal(); // Close modal when transaction is skipped
           done++;
@@ -1252,8 +1322,9 @@ async function run() {
         }
 
         try {
-          await updateTransactionCategory(lmToken, t.id, chosenId);
-          const catName = categories.find(c => c.id === chosenId)?.name ?? String(chosenId);
+          await updateTransaction(lmToken, t.id, choice);
+          const catName =
+            categories.find(c => c.id === choice.categoryId)?.name ?? String(choice.categoryId);
           log(`Updated ${title} -> ${catName}`, "ok");
         } finally {
           hideModalLoading();

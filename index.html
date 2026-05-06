@@ -922,6 +922,11 @@
         color: var(--color-text-primary);
         font-style: italic;
       }
+
+      .tx-notes-input {
+        min-height: 5rem;
+        resize: vertical;
+      }
     </style>
   </head>
   <body>
@@ -1053,6 +1058,12 @@
         <div id="suggestWrap" class="muted" style="margin-bottom: 0.5rem"></div>
         <label for="catSelect">Category</label>
         <select id="catSelect"></select>
+        <label for="notesInput">Notes</label>
+        <textarea
+          id="notesInput"
+          class="tx-notes-input"
+          placeholder="Add transaction notes..."
+        ></textarea>
         <div class="actions">
           <button id="cancelBtnModal" class="ghost">Cancel</button>
           <button id="skipBtn" class="ghost">Skip</button>
